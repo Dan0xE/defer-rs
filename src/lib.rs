@@ -451,7 +451,7 @@ macro_rules! defer_scope_init {
 #[allow(unused)]
 mod tests {
     // use super::*;
-    use super::{defer, defer_scope, defer_scope_init, Defer, DeferGroup};
+    use super::{defer, defer_scope, defer_scope_init, Defer, DeferGroup, SendDeferGroup};
     use std::cell::{Cell, RefCell};
 
     use std::io::Write;
@@ -644,5 +644,74 @@ mod tests {
         defer_scope!(add_to_buffer(format!("x is: {}", val.get()), &buff2));
         val.set(3);
     }
+
+    #[test]
+    fn test_method_call_immediate_args() {
+        let a = Cell::new(0);
+        let b = Cell::new(0);
+        let x = Cell::new(1);
+
+        {
+            defer_scope_init!();
+            defer!(a.set(x.get()));
+            defer_scope!(b.set(x.get()));
+            x.set(2);
+        }
+
+        assert_eq!(a.get(), 1);
+        assert_eq!(b.get(), 1);
+    }
+
+    #[test]
+    fn test_defer_group_runs_all_on_panic() {
+        let log = RefCell::new(Vec::new());
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut group = DeferGroup::new();
+            group.add(Box::new(|| log.borrow_mut().push(1)));
+            group.add(Box::new(|| {
+                log.borrow_mut().push(2);
+                panic!("boom");
+            }));
+            group.add(Box::new(|| log.borrow_mut().push(3)));
+        }));
+
+        assert!(res.is_err());
+        assert_eq!(*log.borrow(), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn test_send_defer_group() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let val = Arc::new(AtomicUsize::new(0));
+        let val_clone = Arc::clone(&val);
+
+        let mut group = SendDeferGroup::new();
+        group.add(Box::new(move || {
+            val_clone.store(1, Ordering::SeqCst);
+        }));
+
+        std::thread::spawn(move || drop(group)).join().unwrap();
+        assert_eq!(val.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_defer_scope_init_send() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn assert_send<T: Send>(_: &T) {}
+
+        let val = AtomicUsize::new(0);
+        let fut = async {
+            defer_scope_init!(send);
+            defer_scope!(val.store(1, Ordering::SeqCst));
+            async {}.await;
+        };
+
+        assert_send(&fut);
+    }
 }
-    

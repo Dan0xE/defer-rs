@@ -6,6 +6,9 @@ extern crate self as defer_rs;
 #[cfg(not(doc))]
 pub use defer_rs_impl::{defer_scope, defer_scope_init};
 
+#[doc(hidden)]
+pub use defer_rs_impl::call_indexed;
+
 /// A utility struct for deferred execution of a closure.
 ///
 /// The `Defer` struct allows you to execute a closure once the `Defer` instance goes out of scope.
@@ -297,18 +300,18 @@ macro_rules! defer{
     ($func:ident($($arg:expr),* $(,)? )) => {
         let ___deferred_code_captured_args = ( $( $arg, )* );
         let ___deferred_code =$crate::Defer::new(move|| {
-            ::defer_rs_impl::call_indexed!($func($($arg),*));
+            $crate::call_indexed!($func($($arg),*));
         });
     };
 
     // The following two patterns are only here to surround the input in a block statement and to filter the `move` keyword
     // and pass it back (if it exists) recursively to the the first case to handle the actual code generation
     (move $($body:tt)+ ) => {
-        defer!(@move@ {$($body)*})
+        $crate::defer!(@move@ {$($body)*})
     };
 
     ($($body:tt)+ ) => {
-        defer!({$($body)*})
+        $crate::defer!({$($body)*})
     };
 }
 

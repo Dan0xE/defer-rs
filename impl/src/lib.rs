@@ -75,12 +75,13 @@ fn expand_defer(kind: DeferKind, krate: &Path, scoped: bool) -> proc_macro::Toke
             let args = call.args.iter();
             let indices = (0..args.len()).map(Index::from);
 
+            let func_ident = Ident::new("___deferred_code_func", mixed);
             let bind = quote! {
-                let #args_ident = ( #( #args, )* );
+                let (mut #func_ident, #args_ident) = (#func, ( #( #args, )* ));
             };
             let closure = quote! {
                 move || {
-                    #func(#(#args_ident.#indices, )*);
+                    #func_ident(#(#args_ident.#indices, )*);
                 }
             };
 

@@ -3,6 +3,8 @@
 // This `extern` is to facilitate easier crate resolution in tests for the proc generated code
 extern crate self as defer_rs;
 
+use std::collections::VecDeque;
+
 #[cfg(not(doc))]
 pub use defer_rs_impl::{defer_scope, defer_scope_init};
 
@@ -101,7 +103,7 @@ impl<T: FnOnce()> Drop for Defer<T> {
 ///
 /// See also: [`defer_scope!`], [`defer_scope_init!`], [`Defer`], and [`defer!`].
 #[must_use = "DeferGroup MUST be bound to a variable to function properly; otherwise, it will be dropped immediately, executing the enclosed closure!"]
-pub struct DeferGroup<'a>(Vec<Option<Box<dyn FnOnce() + 'a>>>);
+pub struct DeferGroup<'a>(VecDeque<Box<dyn FnOnce() + 'a>>);
 
 impl<'a> DeferGroup<'a> {
     /// Creates a new `DeferGroup`.
@@ -117,7 +119,7 @@ impl<'a> DeferGroup<'a> {
     /// // Add deferred actions...
     /// ```
     pub fn new() -> Self {
-        Self(Vec::new())
+        Self(VecDeque::new())
     }
 
     /// Adds a deferred closure to the start (0-index) of the `DeferGroup` queue.
@@ -141,7 +143,7 @@ impl<'a> DeferGroup<'a> {
     /// }
     /// ```
     pub fn add(&mut self, f: Box<dyn FnOnce() + 'a>) {
-        self.0.insert(0, Some(f));
+        self.0.push_front(f);
     }
 
     /// Pushes a deferred closure to the end of the `DeferGroup` queue.
@@ -165,15 +167,28 @@ impl<'a> DeferGroup<'a> {
     /// }    
     /// ```
     pub fn push(&mut self, f: Box<dyn FnOnce() + 'a>) {
-        self.0.push(Some(f));
+        self.0.push_back(f);
+    }
+
+    fn run_all(&mut self) {
+        struct UnwindGuard<'b, 'a>(&'b mut DeferGroup<'a>);
+        impl Drop for UnwindGuard<'_, '_> {
+            fn drop(&mut self) {
+                self.0.run_all();
+            }
+        }
+
+        let guard = UnwindGuard(self);
+        while let Some(deferred) = guard.0 .0.pop_front() {
+            deferred();
+        }
+        std::mem::forget(guard);
     }
 }
 
 impl<'a> Drop for DeferGroup<'a> {
-    fn drop(self: &mut DeferGroup<'a>) {
-        for deferred in &mut self.0 {
-            unsafe { deferred.take().unwrap_unchecked()() };
-        }
+    fn drop(&mut self) {
+        self.run_all();
     }
 }
 

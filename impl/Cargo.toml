@@ -7,7 +7,6 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 documentation = "https://docs.rs/defer-rs"
-homepage = "https://github.com/AhmadAlHallak/defer-rs"
 repository = "https://github.com/AhmadAlHallak/defer-rs"
 
 [lib]

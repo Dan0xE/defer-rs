@@ -8,7 +8,6 @@ description = """
 Deferred execution Rust utilities.
 """
 documentation = "https://docs.rs/defer-rs"
-homepage = "https://github.com/AhmadAlHallak/defer-rs"
 repository = "https://github.com/AhmadAlHallak/defer-rs"
 readme = "README.md"
 exclude = ["/.github/*", "/.gitignore"]

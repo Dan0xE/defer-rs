@@ -85,6 +85,8 @@ impl<T: FnOnce()> Drop for Defer<T> {
 ///
 /// **Note: `DeferGroup` MUST be bound to a variable to function properly; otherwise, it will be dropped immediately, executing the enclosed closures!**
 ///
+/// **Note:** `DeferGroup` stores `Box<dyn FnOnce()>` and is therefore `!Send`, so it cannot be held across an `.await` point in a `Send` future. Use [`SendDeferGroup`] when you need a `Send` group (or [`Defer`], which is `Send` when its closure is `Send`).
+///
 /// # Example
 ///
 /// ```rust
@@ -170,21 +172,6 @@ impl<'a> DeferGroup<'a> {
     pub fn push(&mut self, f: Box<dyn FnOnce() + 'a>) {
         self.0.push_back(f);
     }
-
-    fn run_all(&mut self) {
-        struct UnwindGuard<'b, 'a>(&'b mut DeferGroup<'a>);
-        impl Drop for UnwindGuard<'_, '_> {
-            fn drop(&mut self) {
-                self.0.run_all();
-            }
-        }
-
-        let guard = UnwindGuard(self);
-        while let Some(deferred) = guard.0 .0.pop_front() {
-            deferred();
-        }
-        std::mem::forget(guard);
-    }
 }
 
 impl Default for DeferGroup<'_> {
@@ -193,10 +180,77 @@ impl Default for DeferGroup<'_> {
     }
 }
 
-impl<'a> Drop for DeferGroup<'a> {
+impl Drop for DeferGroup<'_> {
     fn drop(&mut self) {
-        self.run_all();
+        run_all(&mut self.0);
     }
+}
+
+/// A `Send` variant of [`DeferGroup`] for explicitly scoped deferred execution across thread or async `.await` boundaries.
+///
+/// Unlike [`DeferGroup`], `SendDeferGroup` requires queued closures to be `Send`, making the group itself `Send`
+/// so it can be held across `.await` points in `Send` futures or moved across threads.
+///
+/// **Note: `SendDeferGroup` MUST be bound to a variable to function properly; otherwise, it will be dropped immediately, executing the enclosed closures!**
+///
+/// # Example
+///
+/// ```rust
+/// use defer_rs::SendDeferGroup;
+///
+/// let mut defer_group = SendDeferGroup::new();
+/// defer_group.add(Box::new(|| {
+///     println!("Deferred action executed!");
+/// }));
+/// ```
+///
+/// See also: [`DeferGroup`], [`defer_scope_init!`], [`defer_scope!`], [`Defer`], and [`defer!`].
+#[must_use = "SendDeferGroup MUST be bound to a variable to function properly; otherwise, it will be dropped immediately, executing the enclosed closure!"]
+pub struct SendDeferGroup<'a>(VecDeque<Box<dyn FnOnce() + Send + 'a>>);
+
+impl<'a> SendDeferGroup<'a> {
+    /// Creates a new `SendDeferGroup`.
+    pub fn new() -> Self {
+        Self(VecDeque::new())
+    }
+
+    /// Adds a deferred `Send` closure to the start (0-index) of the `SendDeferGroup` queue.
+    pub fn add(&mut self, f: Box<dyn FnOnce() + Send + 'a>) {
+        self.0.push_front(f);
+    }
+
+    /// Pushes a deferred `Send` closure to the end of the `SendDeferGroup` queue.
+    pub fn push(&mut self, f: Box<dyn FnOnce() + Send + 'a>) {
+        self.0.push_back(f);
+    }
+}
+
+impl Default for SendDeferGroup<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SendDeferGroup<'_> {
+    fn drop(&mut self) {
+        run_all(&mut self.0);
+    }
+}
+
+fn run_all<F: FnOnce()>(queue: &mut VecDeque<F>) {
+    struct UnwindGuard<'a, F: FnOnce()>(&'a mut VecDeque<F>);
+
+    impl<F: FnOnce()> Drop for UnwindGuard<'_, F> {
+        fn drop(&mut self) {
+            run_all(self.0);
+        }
+    }
+
+    let guard = UnwindGuard(queue);
+    while let Some(deferred) = guard.0.pop_front() {
+        deferred();
+    }
+    std::mem::forget(guard);
 }
 
 /// A macro for deferring execution of code until the current scope exits.
@@ -271,7 +325,9 @@ impl<'a> Drop for DeferGroup<'a> {
 /// This behavior can easily be disabled by postfixing the call expression with a `;`.
 ///
 /// Note: `move` cannot be used when the macro is used this way,
-/// as it's implied.
+/// as it's implied for function calls. For method calls (`receiver.method(arg)`),
+/// `arg` is evaluated immediately at defer time while `receiver` is evaluated at drop time
+/// so the receiver isn't moved or held borrowed across the scope.
 ///
 /// ```rust
 /// use defer_rs::defer;
@@ -325,6 +381,8 @@ macro_rules! defer {
 /// **Important Notes**:
 /// - The [`defer_scope_init!`] macro **must** be invoked before using `defer_scope!`, and both macros must share a scope.
 /// - You can invoke the `defer_scope!` macro multiple times for a given `defer_scope_init!` invocation.
+/// - Due to Rust's macro hygiene, invoking `defer_scope!` inside a user-defined `macro_rules!` macro cannot see an outer `defer_scope_init!()`.
+/// - The default `defer_scope_init!()` group is `!Send`; use `defer_scope_init!(send)` if it needs to be held across `.await` points in a `Send` future (unlike [`defer!`], which is `Send` when its captures are).
 ///
 /// # Examples
 ///
@@ -360,12 +418,19 @@ macro_rules! defer_scope { ($($tt:tt)*) => { ... } }
 /// Initializes a [DeferGroup], which is an empty collection of closures to run at the end of the scope containing the invocation.
 /// It provides no functionality by itself and should be called before any [defer_scope!] invocation(s).
 ///
-/// No arguments should be passed to the macro invocation.
+/// Pass no arguments for a standard (`!Send`) scope, or pass `send` (`defer_scope_init!(send)`) for a `Send` scope
+/// that can be held across `.await` points in `Send` futures.
+///
+/// **Notes:**
+/// - `defer_scope_init!()` is `!Send` (stores `Box<dyn FnOnce()>`); use `defer_scope_init!(send)` when you need a `Send` scope.
+/// - Due to Rust's macro hygiene, a `defer_scope!` invoked inside a user-defined `macro_rules!` macro cannot see an outer `defer_scope_init!()`.
 ///
 /// # Usage
 ///
 /// ```rust
 /// defer_rs::defer_scope_init!();
+/// // Or for a `Send` scope:
+/// defer_rs::defer_scope_init!(send);
 /// ```
 /// ## Expands to:
 /// ```rust
@@ -374,10 +439,13 @@ macro_rules! defer_scope { ($($tt:tt)*) => { ... } }
 ///
 /// For more detailed examples, refer to the documentation for [defer_scope!].
 ///
-/// See also: [`DeferGroup`], [`defer_scope!`], and [`defer!`].
+/// See also: [`DeferGroup`], [`SendDeferGroup`], [`defer_scope!`], and [`defer!`].
 #[cfg(doc)]
 #[macro_export]
-macro_rules! defer_scope_init { () => { ... } }
+macro_rules! defer_scope_init {
+    () => { ... };
+    (send) => { ... };
+}
 
 #[cfg(test)]
 #[allow(unused)]

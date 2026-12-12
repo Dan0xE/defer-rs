@@ -271,6 +271,12 @@ This will be printed 12th
 This will be printed 13th/last
 ```
 
+## Caveats
+
+- **`DeferGroup` / `defer_scope_init!()` are `!Send`**: Because they store `Box<dyn FnOnce()>` (allowing `!Send` captures like `&RefCell` or `Rc`), they cannot be held across an `.await` point inside a `Send` future. Use `SendDeferGroup` or `defer_scope_init!(send)` when you need a `Send` scoped group (`Defer` / `defer!` is automatically `Send` whenever its captures are `Send`).
+- **`defer_scope!` inside `macro_rules!`**: Due to Rust's macro hygiene, a `defer_scope!` expanded inside a user-defined `macro_rules!` macro cannot see a `defer_scope_init!()` invoked outside that macro.
+- **Method-call receiver evaluation order**: In `defer!(get_target().method(arg))` (and `defer_scope!`), `arg` is evaluated immediately at defer time while `get_target()` is evaluated at drop time. This is intentional so receivers are not moved or held borrowed across the scope (e.g. `defer!(val.set(x.get()))` or `defer!(buff.borrow_mut().push(x.get()))`).
+
 <br>
 
 #### License

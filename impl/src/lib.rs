@@ -272,6 +272,8 @@ pub fn __defer_impl(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// **Important Notes**:
 /// - The [`defer_scope_init!`] macro **must** be invoked before using `defer_scope!`, and both macros must share a scope.
 /// - You can invoke the `defer_scope!` macro multiple times for a given `defer_scope_init!` invocation.
+/// - Due to Rust's macro hygiene, invoking `defer_scope!` inside a user-defined `macro_rules!` macro cannot see an outer `defer_scope_init!()`.
+/// - The default `defer_scope_init!()` group is `!Send`; use `defer_scope_init!(send)` if it needs to be held across `.await` points in a `Send` future (unlike [`defer!`](https://docs.rs/defer_rs/latest/defer_rs/macro.defer.html), which is `Send` when its captures are).
 ///
 /// # Examples
 /// 
@@ -310,15 +312,43 @@ pub fn defer_scope(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 }
 
 
+struct DeferScopeInitInput {
+    send: bool,
+}
+
+impl Parse for DeferScopeInitInput {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        if input.is_empty() {
+            return Ok(Self { send: false });
+        }
+
+        let err_msg = "defer_scope_init! takes no arguments, or `send` for a `Send` scope";
+        let ident: Ident = input.parse().map_err(|_| input.error(err_msg))?;
+
+        if ident != "send" {
+            return Err(syn::Error::new(ident.span(), err_msg));
+        }
+
+        Ok(Self { send: true })
+    }
+}
+
 /// Initializes a [DeferGroup], which is an empty collection of closures to run at the end of the scope containing the invocation.
 /// It provides no functionality by itself and should be called before any [defer_scope!] invocation(s).
-/// 
-/// No arguments should be passed to the macro invocation.
-/// 
+///
+/// Pass no arguments for a standard (`!Send`) scope, or pass `send` (`defer_scope_init!(send)`) for a `Send` scope
+/// that can be held across `.await` points in `Send` futures.
+///
+/// **Notes:**
+/// - `defer_scope_init!()` is `!Send` (stores `Box<dyn FnOnce()>`); use `defer_scope_init!(send)` when you need a `Send` scope.
+/// - Due to Rust's macro hygiene, a `defer_scope!` invoked inside a user-defined `macro_rules!` macro cannot see an outer `defer_scope_init!()`.
+///
 /// # Usage
-/// 
+///
 /// ```rust
 /// defer_rs::defer_scope_init!();
+/// // Or for a `Send` scope:
+/// defer_rs::defer_scope_init!(send);
 /// ```
 /// ## Expands to:
 /// ```rust
@@ -327,38 +357,28 @@ pub fn defer_scope(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 ///
 /// For more detailed examples, refer to the documentation for [defer_scope!].
 ///
-/// See also: [`DeferGroup`](https://docs.rs/defer_rs/latest/defer_rs/struct.DeferGroup.html), [`defer_scope!`], and [`defer!`](https://docs.rs/defer_rs/latest/defer_rs/macro.defer.html).
+/// See also: [`DeferGroup`](https://docs.rs/defer_rs/latest/defer_rs/struct.DeferGroup.html), [`SendDeferGroup`](https://docs.rs/defer_rs/latest/defer_rs/struct.SendDeferGroup.html), [`defer_scope!`], and [`defer!`](https://docs.rs/defer_rs/latest/defer_rs/macro.defer.html).
 // THIS DOC COMMENT MUST BE KEPT IN SYNC WITH THE DOC COMMENT ON THE FAKE `cfg(doc)` `defer_scope_init!` DECLARTIVE MACRO IN THE PARENT `defer_rs` CRATE!
 #[doc(hidden)]
 // This is used to bypass `macro_rules` identifier hygiene
 #[proc_macro]
 pub fn defer_scope_init(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    if !input.is_empty() {
-        return quote! {
-            ::core::compile_error!("defer_scope_init! doesn't take any arguments")
-        }
-        .into();
-    }
+    let DeferScopeInitInput { send } = syn::parse_macro_input!(input as DeferScopeInitInput);
+    let send_bound = send.then(|| quote! { + ::core::marker::Send });
 
     // Inline a self-contained group type so this macro doesn't depend on the `defer_rs` crate name
     // (direct proc macros can't use `$crate` without breaking `___deferred_code_group` hygiene).
     quote! {
         let mut ___deferred_code_group = {
-            struct __DeferGroup<'a>(
-                pub ::std::collections::VecDeque<::std::boxed::Box<dyn ::core::ops::FnOnce() + 'a>>,
-            );
+            type __Task<'a> = ::std::boxed::Box<dyn ::core::ops::FnOnce() #send_bound + 'a>;
+
+            struct __DeferGroup<'a>(pub ::std::collections::VecDeque<__Task<'a>>);
 
             impl ::core::ops::Drop for __DeferGroup<'_> {
                 fn drop(&mut self) {
-                    fn run_all<'a>(
-                        queue: &mut ::std::collections::VecDeque<
-                            ::std::boxed::Box<dyn ::core::ops::FnOnce() + 'a>,
-                        >,
-                    ) {
+                    fn run_all<'a>(queue: &mut ::std::collections::VecDeque<__Task<'a>>) {
                         struct UnwindGuard<'b, 'a>(
-                            &'b mut ::std::collections::VecDeque<
-                                ::std::boxed::Box<dyn ::core::ops::FnOnce() + 'a>,
-                            >,
+                            &'b mut ::std::collections::VecDeque<__Task<'a>>,
                         );
 
                         impl ::core::ops::Drop for UnwindGuard<'_, '_> {

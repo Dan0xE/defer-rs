@@ -9,11 +9,13 @@ use syn::{
 pub fn call_indexed(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = syn::parse_macro_input!(input as syn::ExprCall);
 
+    let attrs = input.attrs;
     let func = input.func;
     let args = input.args.iter();
     let i = (0..args.len()).map(syn::Index::from);
     quote::quote! {
         {
+            #(#attrs)*
             #func(#(___deferred_code_captured_args.#i, )*);
         }
     }
@@ -78,19 +80,29 @@ impl Parse for DeferStmtExpr {
 pub fn defer_scope(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let ast: syn::Result<syn::ExprCall> = syn::parse(input.clone());
     if let Ok(call) = ast {
+        let attrs = call.attrs;
         let func = call.func;
         let args = call.args.iter();
         let i = (0..args.len()).map(syn::Index::from);
-        quote::quote! {
-
-            let ___deferred_code_captured_args = ( #( #args, )* );
+        let body = quote::quote! {
             {
+                let ___deferred_code_captured_args = ( #( #args, )* );
                 ___deferred_code_group.add(::std::boxed::Box::new( move || {
                     #func(#(___deferred_code_captured_args.#i, )*);
                 }));
             }
+        };
+        if attrs.is_empty() {
+            body.into()
+        } else {
+            quote::quote! {
+                {
+                    #(#attrs)*
+                    #body
+                }
+            }
+            .into()
         }
-        .into()
     } else {
         let DeferStmtExpr { move_kw, deferred } = syn::parse(input).unwrap();
         quote::quote! {

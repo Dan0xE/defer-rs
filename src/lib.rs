@@ -9,7 +9,17 @@ use std::collections::VecDeque;
 pub use defer_rs_impl::{defer_scope, defer_scope_init};
 
 #[doc(hidden)]
-pub use defer_rs_impl::call_indexed;
+pub use defer_rs_impl::__defer_impl;
+
+#[doc(hidden)]
+pub struct __MoveOnly<T>(pub T);
+
+impl<T> __MoveOnly<T> {
+    #[inline(always)]
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
 
 /// A utility struct for deferred execution of a closure.
 ///
@@ -304,41 +314,8 @@ impl<'a> Drop for DeferGroup<'a> {
 /// See also: [`Defer`], [`DeferGroup`], and [`defer_scope!`].
 #[macro_export]
 macro_rules! defer {
-    // Internal arm for `move` closures from the recursive pattern below.
-    (@move@ $body:block$(;)?) => {
-        let ___deferred_code = $crate::Defer::new(move || $body);
-    };
-
-    // This pattern matches block inputs directly, as well as the wrapped results from the fallback patterns below.
-    ($body:block$(;)?) => {
-        let ___deferred_code = $crate::Defer::new(|| $body);
-    };
-
-    // Match `move` and control-flow keywords before the call arm, since `:ident` also matches keywords
-    // (e.g. `defer!(move (expr))` or `defer!(return ())`).
-    (move $($body:tt)+) => {
-        $crate::defer!(@move@ {$($body)*})
-    };
-
-    (return $($body:tt)*) => {
-        $crate::defer!({ return $($body)* })
-    };
-
-    (break $($body:tt)*) => {
-        $crate::defer!({ break $($body)* })
-    };
-
-    // This either matches immediately or doesn't at all!
-    ($func:ident($($arg:expr),* $(,)? )) => {
-        let ___deferred_code_captured_args = ( $( $arg, )* );
-        let ___deferred_code = $crate::Defer::new(move || {
-            $crate::call_indexed!($func($($arg),*));
-        });
-    };
-
-    // Surround non-block input in a block and forward to the block arm above.
-    ($($body:tt)+) => {
-        $crate::defer!({$($body)*})
+    ($($tt:tt)*) => {
+        $crate::__defer_impl! { $crate; $($tt)* }
     };
 }
 

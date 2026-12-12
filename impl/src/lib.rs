@@ -1,29 +1,11 @@
+use quote::quote;
 use syn::{
-    parse::{Parse, ParseStream},
-    Stmt,
+    parse::{discouraged::Speculative, Parse, ParseStream},
+    Expr, ExprCall, ExprMethodCall, Ident, Index, Path, Stmt, Token,
 };
 
-// This will be no longer needed when either the `index` macro meta variable expression (#122808) or `std::ops::Fn::call` method land in stable,
-#[doc(hidden)]
-#[proc_macro]
-pub fn call_indexed(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let input = syn::parse_macro_input!(input as syn::ExprCall);
-
-    let attrs = input.attrs;
-    let func = input.func;
-    let args = input.args.iter();
-    let i = (0..args.len()).map(syn::Index::from);
-    quote::quote! {
-        {
-            #(#attrs)*
-            #func(#(___deferred_code_captured_args.#i, )*);
-        }
-    }
-    .into()
-}
-
 struct DeferStmtExpr {
-    move_kw: Option<syn::token::Move>,
+    move_kw: Option<Token![move]>,
     deferred: Vec<Stmt>,
 }
 
@@ -34,6 +16,152 @@ impl Parse for DeferStmtExpr {
             deferred: input.call(syn::Block::parse_within)?,
         })
     }
+}
+
+enum DeferKind {
+    Call(ExprCall),
+    MethodCall(ExprMethodCall),
+    Stmts(DeferStmtExpr),
+}
+
+impl Parse for DeferKind {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let fork = input.fork();
+
+        if let Ok(expr) = fork.parse::<Expr>() {
+            if fork.is_empty() {
+                match expr {
+                    Expr::Call(call) => {
+                        input.advance_to(&fork);
+                        return Ok(Self::Call(call));
+                    }
+
+                    Expr::MethodCall(call) => {
+                        input.advance_to(&fork);
+                        return Ok(Self::MethodCall(call));
+                    }
+
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(Self::Stmts(input.parse()?))
+    }
+}
+
+struct DeferImplInput {
+    krate: Path,
+    kind: DeferKind,
+}
+
+impl Parse for DeferImplInput {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let krate = input.parse()?;
+        let _semi: Token![;] = input.parse()?;
+        let kind = input.parse()?;
+
+        Ok(Self { krate, kind })
+    }
+}
+
+fn expand_defer(kind: DeferKind, krate: &Path, scoped: bool) -> proc_macro::TokenStream {
+    let mixed = proc_macro::Span::mixed_site().into();
+    let args_ident = Ident::new("___deferred_code_captured_args", mixed);
+
+    let (call_attrs, bind_args, closure) = match kind {
+        DeferKind::Call(call) => {
+            let func = call.func;
+            let args = call.args.iter();
+            let indices = (0..args.len()).map(Index::from);
+
+            let bind = quote! {
+                let #args_ident = ( #( #args, )* );
+            };
+            let closure = quote! {
+                move || {
+                    #func(#(#args_ident.#indices, )*);
+                }
+            };
+
+            (call.attrs, Some(bind), closure)
+        }
+
+        DeferKind::MethodCall(call) => {
+            let receiver = call.receiver;
+            let method = call.method;
+            let turbofish = call.turbofish;
+            let args = call.args.iter();
+            let indices = (0..args.len()).map(Index::from);
+
+            // Wrap args in `__MoveOnly` so only the args move into the closure,
+            // leaving the receiver free to be borrowed normally.
+            let bind = quote! {
+                let #args_ident = #krate::__MoveOnly(( #( #args, )* ));
+            };
+            let closure = quote! {
+                || {
+                    let #args_ident = #args_ident.into_inner();
+                    #receiver.#method #turbofish (#(#args_ident.#indices, )*);
+                }
+            };
+
+            (call.attrs, Some(bind), closure)
+        }
+
+        DeferKind::Stmts(DeferStmtExpr { move_kw, deferred }) => {
+            let closure = quote! {
+                #move_kw || {
+                    #(#deferred)*;
+                }
+            };
+
+            (Vec::new(), None, closure)
+        }
+    };
+
+    if scoped {
+        let body = quote! {
+            {
+                #bind_args
+                ___deferred_code_group.add(::std::boxed::Box::new(#closure));
+            }
+        };
+
+        if call_attrs.is_empty() {
+            return body.into();
+        }
+
+        return quote! {
+            {
+                #(#call_attrs)*
+                #body
+            }
+        }
+        .into();
+    }
+
+    let defer_ident = Ident::new("___deferred_code", mixed);
+    let bind_args = bind_args.map(|bind| {
+        quote! {
+            #(#call_attrs)*
+            #bind
+        }
+    });
+
+    quote! {
+        #bind_args
+        #(#call_attrs)*
+        let #defer_ident = #krate::Defer::new(#closure);
+    }
+    .into()
+}
+
+#[doc(hidden)]
+#[proc_macro]
+pub fn __defer_impl(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let DeferImplInput { krate, kind } = syn::parse_macro_input!(input as DeferImplInput);
+    expand_defer(kind, &krate, false)
 }
 
 
@@ -78,42 +206,10 @@ impl Parse for DeferStmtExpr {
 // A proc_macro is used instead of `macro_rules` to bypass identifier hygiene
 #[proc_macro]
 pub fn defer_scope(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let ast: syn::Result<syn::ExprCall> = syn::parse(input.clone());
-    if let Ok(call) = ast {
-        let attrs = call.attrs;
-        let func = call.func;
-        let args = call.args.iter();
-        let i = (0..args.len()).map(syn::Index::from);
-        let body = quote::quote! {
-            {
-                let ___deferred_code_captured_args = ( #( #args, )* );
-                ___deferred_code_group.add(::std::boxed::Box::new( move || {
-                    #func(#(___deferred_code_captured_args.#i, )*);
-                }));
-            }
-        };
-        if attrs.is_empty() {
-            body.into()
-        } else {
-            quote::quote! {
-                {
-                    #(#attrs)*
-                    #body
-                }
-            }
-            .into()
-        }
-    } else {
-        let DeferStmtExpr { move_kw, deferred } = syn::parse(input).unwrap();
-        quote::quote! {
-            {
-                ___deferred_code_group.add(::std::boxed::Box::new(#move_kw || {
-                    #(#deferred)*;
-                }));
-            }
-        }
-        .into()
-    }
+    let kind = syn::parse_macro_input!(input as DeferKind);
+    let krate: Path = syn::parse_quote!(::defer_rs);
+
+    expand_defer(kind, &krate, true)
 }
 
 

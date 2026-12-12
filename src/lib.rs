@@ -1,8 +1,5 @@
 #![doc = include_str!("../README.md")]
 
-// This `extern` is to facilitate easier crate resolution in tests for the proc generated code
-extern crate self as defer_rs;
-
 use std::collections::VecDeque;
 
 #[cfg(not(doc))]
@@ -13,13 +10,6 @@ pub use defer_rs_impl::__defer_impl;
 
 #[doc(hidden)]
 pub struct __MoveOnly<T>(pub T);
-
-impl<T> __MoveOnly<T> {
-    #[inline(always)]
-    pub fn into_inner(self) -> T {
-        self.0
-    }
-}
 
 /// A utility struct for deferred execution of a closure.
 ///
@@ -267,12 +257,12 @@ impl<'a> Drop for DeferGroup<'a> {
 /// });
 /// ```
 ///
-/// ## Immmediately evaluating passed arguments:
+/// ## Immediately evaluating passed arguments:
 /// A common pattern in languages with a `defer` keyword (i.e., `Go`),
 /// is to defer a single function/method call,
 /// in that case, arguments passed to the call are usually evaluated immediately,
-/// this can be mimicked using the `defer!` macro on a single call expression,
-/// This behavior can easily be disabled by postfixing the  call expression.
+/// this can be mimicked using the `defer!` macro on a single call expression.
+/// This behavior can easily be disabled by postfixing the call expression with a `;`.
 ///
 /// Note: `move` cannot be used when the macro is used this way,
 /// as it's implied.
@@ -302,9 +292,10 @@ impl<'a> Drop for DeferGroup<'a> {
 /// }
 ///
 /// let x = Cell::new(0);
-/// let ___deferred_code_captured_args = (format!("Var x now is: {}", x.get()), );
-/// let ___deferred_code = ::defer_rs::Defer::new( move || {
-///                 print(___deferred_code_captured_args.0);
+/// let (mut ___deferred_code_func, ___deferred_code_captured_args) =
+///     (print, (format!("Var x now is: {}", x.get()), ));
+/// let ___deferred_code = ::defer_rs::Defer::new(move || {
+///     ___deferred_code_func(___deferred_code_captured_args.0);
 /// });
 /// let ___deferred_code = ::defer_rs::Defer::new(|| {
 ///     print(format!("Var x later is: {}", x.get()))
@@ -426,7 +417,7 @@ mod tests {
                     // Define a new DeferGroup
                     defer_scope_init!();
 
-                    // This will evaluate the arguments passed to the invoked at function at time of macro invocation (now), results in `0`
+                    // This will evaluate the arguments passed to the invoked function at time of macro invocation (now), results in `1`
                     // Using `defer!` here instead of `defer_scope!` will result in identical behavior!
                     defer_scope!(add_to_buffer(
                         format!("This will be printed 1st, x is: {}", val.get()),

@@ -65,7 +65,7 @@ impl Parse for DeferImplInput {
     }
 }
 
-fn expand_defer(kind: DeferKind, krate: &Path, scoped: bool) -> proc_macro::TokenStream {
+fn expand_defer(kind: DeferKind, krate: Option<&Path>) -> proc_macro::TokenStream {
     let mixed = proc_macro::Span::mixed_site().into();
     let args_ident = Ident::new("___deferred_code_captured_args", mixed);
 
@@ -95,14 +95,20 @@ fn expand_defer(kind: DeferKind, krate: &Path, scoped: bool) -> proc_macro::Toke
             let args = call.args.iter();
             let indices = (0..args.len()).map(Index::from);
 
-            // Wrap args in `__MoveOnly` so only the args move into the closure,
-            // leaving the receiver free to be borrowed normally.
-            let bind = quote! {
-                let #args_ident = #krate::__MoveOnly(( #( #args, )* ));
+            // Wrap args in a non-Copy wrapper so only the args move into the closure
+            // (via `{ #args_ident }.0`), leaving the receiver free to be borrowed normally.
+            let bind = match krate {
+                Some(krate) => quote! {
+                    let #args_ident = #krate::__MoveOnly(( #( #args, )* ));
+                },
+                None => quote! {
+                    struct __MoveOnly<T>(T);
+                    let #args_ident = __MoveOnly(( #( #args, )* ));
+                },
             };
             let closure = quote! {
                 || {
-                    let #args_ident = #args_ident.into_inner();
+                    let #args_ident = { #args_ident }.0;
                     #receiver.#method #turbofish (#(#args_ident.#indices, )*);
                 }
             };
@@ -121,11 +127,11 @@ fn expand_defer(kind: DeferKind, krate: &Path, scoped: bool) -> proc_macro::Toke
         }
     };
 
-    if scoped {
+    let Some(krate) = krate else {
         let body = quote! {
             {
                 #bind_args
-                ___deferred_code_group.add(::std::boxed::Box::new(#closure));
+                ___deferred_code_group.0.push_front(::std::boxed::Box::new(#closure));
             }
         };
 
@@ -140,7 +146,7 @@ fn expand_defer(kind: DeferKind, krate: &Path, scoped: bool) -> proc_macro::Toke
             }
         }
         .into();
-    }
+    };
 
     let defer_ident = Ident::new("___deferred_code", mixed);
     let bind_args = bind_args.map(|bind| {
@@ -162,7 +168,7 @@ fn expand_defer(kind: DeferKind, krate: &Path, scoped: bool) -> proc_macro::Toke
 #[proc_macro]
 pub fn __defer_impl(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let DeferImplInput { krate, kind } = syn::parse_macro_input!(input as DeferImplInput);
-    expand_defer(kind, &krate, false)
+    expand_defer(kind, Some(&krate))
 }
 
 
@@ -208,9 +214,7 @@ pub fn __defer_impl(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro]
 pub fn defer_scope(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let kind = syn::parse_macro_input!(input as DeferKind);
-    let krate: Path = syn::parse_quote!(::defer_rs);
-
-    expand_defer(kind, &krate, true)
+    expand_defer(kind, None)
 }
 
 
@@ -238,9 +242,52 @@ pub fn defer_scope(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro]
 pub fn defer_scope_init(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     if !input.is_empty() {
-        return quote::quote! {compile_error!("deferfn_init! doesn't take any arguments")}.into();
+        return quote! {
+            ::core::compile_error!("defer_scope_init! doesn't take any arguments")
+        }
+        .into();
     }
-    "let mut ___deferred_code_group = ::defer_rs::DeferGroup::new();"
-        .parse()
-        .unwrap()
+
+    // Inline a self-contained group type so this macro doesn't depend on the `defer_rs` crate name
+    // (direct proc macros can't use `$crate` without breaking `___deferred_code_group` hygiene).
+    quote! {
+        let mut ___deferred_code_group = {
+            struct __DeferGroup<'a>(
+                pub ::std::collections::VecDeque<::std::boxed::Box<dyn ::core::ops::FnOnce() + 'a>>,
+            );
+
+            impl ::core::ops::Drop for __DeferGroup<'_> {
+                fn drop(&mut self) {
+                    fn run_all<'a>(
+                        queue: &mut ::std::collections::VecDeque<
+                            ::std::boxed::Box<dyn ::core::ops::FnOnce() + 'a>,
+                        >,
+                    ) {
+                        struct UnwindGuard<'b, 'a>(
+                            &'b mut ::std::collections::VecDeque<
+                                ::std::boxed::Box<dyn ::core::ops::FnOnce() + 'a>,
+                            >,
+                        );
+
+                        impl ::core::ops::Drop for UnwindGuard<'_, '_> {
+                            fn drop(&mut self) {
+                                run_all(self.0);
+                            }
+                        }
+
+                        let guard = UnwindGuard(queue);
+                        while let ::core::option::Option::Some(deferred) = guard.0.pop_front() {
+                            deferred();
+                        }
+                        ::core::mem::forget(guard);
+                    }
+
+                    run_all(&mut self.0);
+                }
+            }
+
+            __DeferGroup(::std::collections::VecDeque::new())
+        };
+    }
+    .into()
 }

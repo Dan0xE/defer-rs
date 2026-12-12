@@ -1,7 +1,7 @@
 use quote::quote;
 use syn::{
     parse::{discouraged::Speculative, Parse, ParseStream},
-    Expr, ExprCall, ExprMethodCall, Ident, Index, Path, Stmt, Token,
+    Attribute, Expr, ExprCall, ExprMethodCall, Ident, Index, Path, Stmt, Token,
 };
 
 struct DeferStmtExpr {
@@ -11,10 +11,27 @@ struct DeferStmtExpr {
 
 impl Parse for DeferStmtExpr {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        Ok(Self {
-            move_kw: input.parse()?,
-            deferred: input.call(syn::Block::parse_within)?,
-        })
+        // `Token![|]` matches both `|` and `||` in `syn`, so this catches `move |...|` and `move ||`.
+        let is_move_closure = input.peek(Token![move]) && input.peek2(Token![|]);
+
+        let move_kw = if is_move_closure {
+            None
+        } else {
+            input.parse::<Option<Token![move]>>()?
+        };
+
+        if let Some(move_kw) = move_kw {
+            if input.is_empty() {
+                return Err(syn::Error::new(
+                    move_kw.span,
+                    "expected statements after `move`",
+                ));
+            }
+        }
+
+        let deferred = input.call(syn::Block::parse_within)?;
+
+        Ok(Self { move_kw, deferred })
     }
 }
 
@@ -28,25 +45,199 @@ impl Parse for DeferKind {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let fork = input.fork();
 
-        if let Ok(expr) = fork.parse::<Expr>() {
+        if let Ok(mut expr) = fork.parse::<Expr>() {
             if fork.is_empty() {
-                match expr {
-                    Expr::Call(call) => {
-                        input.advance_to(&fork);
-                        return Ok(Self::Call(call));
+                let mut outer_attrs = Vec::new();
+
+                // Unwrap invisible `Delimiter::None` groups injected by `macro_rules!` `:expr` fragments.
+                while let Expr::Group(group) = expr {
+                    outer_attrs.extend(group.attrs);
+                    expr = *group.expr;
+                }
+
+                let kind = match expr {
+                    Expr::Call(mut call) => {
+                        call.attrs.splice(0..0, outer_attrs);
+                        Some(Self::Call(call))
                     }
 
-                    Expr::MethodCall(call) => {
-                        input.advance_to(&fork);
-                        return Ok(Self::MethodCall(call));
+                    Expr::MethodCall(mut call) => {
+                        call.attrs.splice(0..0, outer_attrs);
+                        Some(Self::MethodCall(call))
                     }
 
-                    _ => {}
+                    _ => None,
+                };
+
+                if let Some(kind) = kind {
+                    input.advance_to(&fork);
+                    return Ok(kind);
                 }
             }
         }
 
         Ok(Self::Stmts(input.parse()?))
+    }
+}
+
+impl DeferKind {
+    fn has_expect_attr(attrs: &[Attribute]) -> bool {
+        fn meta_has_expect(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<bool> {
+            if meta.path.is_ident("cfg_attr") {
+                let mut found = false;
+                meta.parse_nested_meta(|nested| {
+                    if meta_has_expect(&nested)? {
+                        found = true;
+                    }
+                    Ok(())
+                })?;
+                return Ok(found);
+            }
+
+            if meta.input.peek(syn::token::Paren) {
+                let _content;
+                syn::parenthesized!(_content in meta.input);
+            } else if meta.input.peek(Token![=]) {
+                let _val: Expr = meta.value()?.parse()?;
+            }
+
+            Ok(meta.path.is_ident("expect"))
+        }
+
+        attrs.iter().any(|attr| {
+            if attr.path().is_ident("expect") {
+                return true;
+            }
+
+            if attr.path().is_ident("cfg_attr") {
+                let mut found = false;
+                let _ = attr.parse_nested_meta(|meta| {
+                    if meta_has_expect(&meta)? {
+                        found = true;
+                    }
+                    Ok(())
+                });
+                return found;
+            }
+
+            false
+        })
+    }
+
+    fn expand(self, krate: Option<&Path>) -> proc_macro::TokenStream {
+        let mixed = proc_macro::Span::mixed_site().into();
+        let args_ident = Ident::new("___deferred_code_captured_args", mixed);
+
+        let (call_attrs, bind_args, closure) = match self {
+            Self::Call(call) => {
+                let func = call.func;
+                let args = call.args.iter();
+                let indices = (0..args.len()).map(Index::from);
+
+                let func_ident = Ident::new("___deferred_code_func", mixed);
+                let bind = quote! {
+                    let (mut #func_ident, #args_ident) = (#func, ( #( #args, )* ));
+                };
+                let closure = quote! {
+                    move || {
+                        #func_ident(#(#args_ident.#indices, )*);
+                    }
+                };
+
+                (call.attrs, Some(bind), closure)
+            }
+
+            Self::MethodCall(call) => {
+                let receiver = call.receiver;
+                let method = call.method;
+                let turbofish = call.turbofish;
+                let args = call.args.iter();
+                let indices = (0..args.len()).map(Index::from);
+
+                // Wrap args in a non-Copy wrapper so only the args move into the closure
+                // (via `{ #args_ident }.0`), leaving the receiver free to be borrowed normally.
+                let bind = match krate {
+                    Some(krate) => quote! {
+                        let #args_ident = #krate::__MoveOnly(( #( #args, )* ));
+                    },
+                    None => quote! {
+                        let #args_ident = ( #( #args, )* );
+                        let #args_ident = {
+                            struct __MoveOnly<T>(T);
+                            __MoveOnly(#args_ident)
+                        };
+                    },
+                };
+                let closure = quote! {
+                    || {
+                        let #args_ident = { #args_ident }.0;
+                        #receiver.#method #turbofish (#(#args_ident.#indices, )*);
+                    }
+                };
+
+                (call.attrs, Some(bind), closure)
+            }
+
+            Self::Stmts(DeferStmtExpr { move_kw, deferred }) => {
+                let closure = quote! {
+                    #move_kw || {
+                        #(#deferred)*;
+                    }
+                };
+
+                (Vec::new(), None, closure)
+            }
+        };
+
+        let Some(krate) = krate else {
+            let body = quote! {
+                {
+                    #bind_args
+                    ___deferred_code_group.0.push_front(::std::boxed::Box::new(#closure));
+                }
+            };
+
+            if call_attrs.is_empty() {
+                return body.into();
+            }
+
+            return quote! {
+                {
+                    #(#call_attrs)*
+                    #body
+                }
+            }
+            .into();
+        };
+
+        let defer_ident = Ident::new("___deferred_code", mixed);
+
+        // `#[expect(...)]` cannot be duplicated across two `let` statements without
+        // triggering `unfulfilled_lint_expectations` on whichever statement doesn't fire the lint.
+        if Self::has_expect_attr(&call_attrs) {
+            return quote! {
+                #(#call_attrs)*
+                let #defer_ident = {
+                    #bind_args
+                    #krate::Defer::new(#closure)
+                };
+            }
+            .into();
+        }
+
+        let bind_args = bind_args.map(|bind| {
+            quote! {
+                #(#call_attrs)*
+                #bind
+            }
+        });
+
+        quote! {
+            #bind_args
+            #(#call_attrs)*
+            let #defer_ident = #krate::Defer::new(#closure);
+        }
+        .into()
     }
 }
 
@@ -65,110 +256,11 @@ impl Parse for DeferImplInput {
     }
 }
 
-fn expand_defer(kind: DeferKind, krate: Option<&Path>) -> proc_macro::TokenStream {
-    let mixed = proc_macro::Span::mixed_site().into();
-    let args_ident = Ident::new("___deferred_code_captured_args", mixed);
-
-    let (call_attrs, bind_args, closure) = match kind {
-        DeferKind::Call(call) => {
-            let func = call.func;
-            let args = call.args.iter();
-            let indices = (0..args.len()).map(Index::from);
-
-            let func_ident = Ident::new("___deferred_code_func", mixed);
-            let bind = quote! {
-                let (mut #func_ident, #args_ident) = (#func, ( #( #args, )* ));
-            };
-            let closure = quote! {
-                move || {
-                    #func_ident(#(#args_ident.#indices, )*);
-                }
-            };
-
-            (call.attrs, Some(bind), closure)
-        }
-
-        DeferKind::MethodCall(call) => {
-            let receiver = call.receiver;
-            let method = call.method;
-            let turbofish = call.turbofish;
-            let args = call.args.iter();
-            let indices = (0..args.len()).map(Index::from);
-
-            // Wrap args in a non-Copy wrapper so only the args move into the closure
-            // (via `{ #args_ident }.0`), leaving the receiver free to be borrowed normally.
-            let bind = match krate {
-                Some(krate) => quote! {
-                    let #args_ident = #krate::__MoveOnly(( #( #args, )* ));
-                },
-                None => quote! {
-                    struct __MoveOnly<T>(T);
-                    let #args_ident = __MoveOnly(( #( #args, )* ));
-                },
-            };
-            let closure = quote! {
-                || {
-                    let #args_ident = { #args_ident }.0;
-                    #receiver.#method #turbofish (#(#args_ident.#indices, )*);
-                }
-            };
-
-            (call.attrs, Some(bind), closure)
-        }
-
-        DeferKind::Stmts(DeferStmtExpr { move_kw, deferred }) => {
-            let closure = quote! {
-                #move_kw || {
-                    #(#deferred)*;
-                }
-            };
-
-            (Vec::new(), None, closure)
-        }
-    };
-
-    let Some(krate) = krate else {
-        let body = quote! {
-            {
-                #bind_args
-                ___deferred_code_group.0.push_front(::std::boxed::Box::new(#closure));
-            }
-        };
-
-        if call_attrs.is_empty() {
-            return body.into();
-        }
-
-        return quote! {
-            {
-                #(#call_attrs)*
-                #body
-            }
-        }
-        .into();
-    };
-
-    let defer_ident = Ident::new("___deferred_code", mixed);
-    let bind_args = bind_args.map(|bind| {
-        quote! {
-            #(#call_attrs)*
-            #bind
-        }
-    });
-
-    quote! {
-        #bind_args
-        #(#call_attrs)*
-        let #defer_ident = #krate::Defer::new(#closure);
-    }
-    .into()
-}
-
 #[doc(hidden)]
 #[proc_macro]
 pub fn __defer_impl(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let DeferImplInput { krate, kind } = syn::parse_macro_input!(input as DeferImplInput);
-    expand_defer(kind, Some(&krate))
+    kind.expand(Some(&krate))
 }
 
 
@@ -214,7 +306,7 @@ pub fn __defer_impl(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro]
 pub fn defer_scope(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let kind = syn::parse_macro_input!(input as DeferKind);
-    expand_defer(kind, None)
+    kind.expand(None)
 }
 
 

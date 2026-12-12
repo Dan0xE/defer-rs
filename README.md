@@ -9,7 +9,7 @@ This crate provides utility structs and macros for deferred execution of code in
 
 - **Defer Statements**: The library introduces the concept of `Defer`ed statements, providing similar functionality to those found in other programming languages. The `Defer` struct allows you to register functions or closures to be executed when the active scope is exited.
 
-- **DeferGroup**: The `DeferGroup` struct allows you to group multiple deferred actions together. When the `DeferGroup` goes out of scope, all registered actions are executed in reverse order.
+- **DeferGroup**: The `DeferGroup` struct allows you to group multiple deferred actions together. When the `DeferGroup` goes out of scope, all registered actions are executed in queue order (reverse/LIFO with `add()`, FIFO with `push()`).
 
 - **Macro Support**: The `defer!` and `defer_scope!` macros simplify the process of creating deferred actions. They can be used to defer function calls, closures, or arbitrary code blocks.
 
@@ -92,9 +92,9 @@ let deferred_action = Defer::new(|| {
 
 ### 4. Grouping Deferred Actions
 
-The `DeferGroup` struct allows you to group multiple deferred actions together. Actions are executed in reverse order when the `DeferGroup` goes out of scope.
+The `DeferGroup` struct allows you to group multiple deferred actions together. Actions are executed from front to back when the `DeferGroup` goes out of scope — `add()` prepends (reverse/LIFO order) and `push()` appends (FIFO order).
 
-Note: The `defer_scope!` and `defer_scope_init!` macros are syntactic sugar for this struct and it's `::add()` method.
+Note: The `defer_scope!` and `defer_scope_init!` macros behave like `DeferGroup` using `add()` (LIFO order).
 
 Example:
 
@@ -113,7 +113,8 @@ defer_group.push(Box::new(|| {
 
 // ... other code ...
 
-// Both deferred actions will be executed in reverse order
+// Executed in order: "First deferred action", then "Second deferred action"
+// (use `add()` for both to execute in reverse order)
 ```
 
 ### 5. Macros Special Case: Capturing closure’s environment by value
@@ -139,9 +140,9 @@ defer_scope_init!(); // Initiate scoped deferred collection
 
 ### 6. Macros Special Case: Immediate evaluation of passed arguments
 
-It's sometimes desireable to have the arguments passed to a deferred function call be evaluated at time of deferment, rather than the deferred time of execution (similar to how the `defer` keyword works in `Go` and other programming languages), this behavior is mimicked when the 'defer!' (or 'defer_scope!') macro is used on a solitary function call.
+It's sometimes desirable to have the arguments passed to a deferred function or method call be evaluated at time of deferment, rather than the deferred time of execution (similar to how the `defer` keyword works in `Go` and other programming languages). This behavior is mimicked when the `defer!` (or `defer_scope!`) macro is used on a solitary function or method call.
 
-Note: This behavior can be disbled by simply postfixing the function call passed to the macro by a `;`.
+Note: This behavior can be disabled by simply postfixing the call passed to the macro with a `;`.
 
 Example:
 
@@ -213,7 +214,7 @@ fn main() {
             // Define a new DeferGroup
             defer_scope_init!();
 
-            // This will evaluate the arguments passed to the invoked at function at time of macro invocation (now), results in `0`
+            // This will evaluate the arguments passed to the invoked function at time of macro invocation (now), results in `1`
             // Using `defer!` here instead of `defer_scope!` will result in identical behavior!
             defer_scope!(print(format!("This will be printed 1st, x is: {}", x.get())));
             x.set(3);

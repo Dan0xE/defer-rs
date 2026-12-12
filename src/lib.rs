@@ -187,6 +187,12 @@ impl<'a> DeferGroup<'a> {
     }
 }
 
+impl Default for DeferGroup<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<'a> Drop for DeferGroup<'a> {
     fn drop(&mut self) {
         self.run_all();

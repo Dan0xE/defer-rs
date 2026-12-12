@@ -303,29 +303,41 @@ impl<'a> Drop for DeferGroup<'a> {
 ///
 /// See also: [`Defer`], [`DeferGroup`], and [`defer_scope!`].
 #[macro_export]
-macro_rules! defer{
-    // This pattern doesn't match the code directly (unless the input is a block statement), but takes the results from the last two patterns!
-    ($(@$move_kw:ident@)? $body:block$(;)?) => {
-        let ___deferred_code =$crate::Defer::new($($move_kw)?||
-            $body
-        );
+macro_rules! defer {
+    // Internal arm for `move` closures from the recursive pattern below.
+    (@move@ $body:block$(;)?) => {
+        let ___deferred_code = $crate::Defer::new(move || $body);
+    };
+
+    // This pattern matches block inputs directly, as well as the wrapped results from the fallback patterns below.
+    ($body:block$(;)?) => {
+        let ___deferred_code = $crate::Defer::new(|| $body);
+    };
+
+    // Match `move` and control-flow keywords before the call arm, since `:ident` also matches keywords
+    // (e.g. `defer!(move (expr))` or `defer!(return ())`).
+    (move $($body:tt)+) => {
+        $crate::defer!(@move@ {$($body)*})
+    };
+
+    (return $($body:tt)*) => {
+        $crate::defer!({ return $($body)* })
+    };
+
+    (break $($body:tt)*) => {
+        $crate::defer!({ break $($body)* })
     };
 
     // This either matches immediately or doesn't at all!
     ($func:ident($($arg:expr),* $(,)? )) => {
         let ___deferred_code_captured_args = ( $( $arg, )* );
-        let ___deferred_code =$crate::Defer::new(move|| {
+        let ___deferred_code = $crate::Defer::new(move || {
             $crate::call_indexed!($func($($arg),*));
         });
     };
 
-    // The following two patterns are only here to surround the input in a block statement and to filter the `move` keyword
-    // and pass it back (if it exists) recursively to the the first case to handle the actual code generation
-    (move $($body:tt)+ ) => {
-        $crate::defer!(@move@ {$($body)*})
-    };
-
-    ($($body:tt)+ ) => {
+    // Surround non-block input in a block and forward to the block arm above.
+    ($($body:tt)+) => {
         $crate::defer!({$($body)*})
     };
 }

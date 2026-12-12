@@ -81,8 +81,9 @@ impl<T: FnOnce()> Defer<T> {
 
 impl<T: FnOnce()> Drop for Defer<T> {
     fn drop(&mut self) {
-        // This is safe, as there is no way to have a `Defer` struct containing a `None` value
-        unsafe { (self.0.take().unwrap_unchecked())() }
+        if let Some(deferred) = self.0.take() {
+            deferred();
+        }
     }
 }
 
